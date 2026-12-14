@@ -23,8 +23,23 @@
 - ✅ 绕过 WAF 限制
 
 ## 使用方法
+===
+[
+  {
+    "cookies": {
+      "session": "xxxx
+    },
+    "api_user": "5229",
+    "provider": "agentrouter.org"
+  }
+]
 
-### 1. Fork 本仓库
+
+{
+  "agentrouter.org": {
+    "domain": "https://agentrouter.org"
+  }
+}### 1. Fork 本仓库
 
 点击右上角的 "Fork" 按钮，将本仓库 fork 到你的账户。
 
