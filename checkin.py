@@ -20,6 +20,7 @@ from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
+	BrowserAuthCapture,
 	BrowserLoginResult,
 	has_session_cookie,
 	is_logged_in,
@@ -33,8 +34,15 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, load_accounts_config, parse_cookies
 from utils.debug import debug_print, is_debug_enabled
+from utils.newapi import (
+	NEW_API_AUTH_REFRESH_PATH,
+	NEW_API_REFRESH_COOKIE_NAME,
+	CheckinResult,
+	exchange_refresh_cookie,
+	execute_new_api_checkin,
+)
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
@@ -70,21 +78,6 @@ def generate_balance_hash(balances):
 	)
 	balance_json = json.dumps(simple_balances, sort_keys=True, separators=(',', ':'))
 	return hashlib.sha256(balance_json.encode('utf-8')).hexdigest()[:16]
-
-
-def parse_cookies(cookies_data):
-	"""解析 cookies 数据"""
-	if isinstance(cookies_data, dict):
-		return cookies_data
-
-	if isinstance(cookies_data, str):
-		cookies_dict = {}
-		for cookie in cookies_data.split(';'):
-			if '=' in cookie:
-				key, value = cookie.strip().split('=', 1)
-				cookies_dict[key] = value
-		return cookies_dict
-	return {}
 
 
 async def get_waf_cookies_with_browser(
@@ -149,7 +142,9 @@ async def login_with_credentials(
 	"""使用邮箱密码通过浏览器登录，返回 cookies 与拦截到的 api user id。"""
 	print(f'[PROCESSING] {account_name}: Logging in with email/password...')
 
-	login_url = f'{provider_config.domain}{provider_config.login_path}'
+	domain = provider_config.domain.rstrip('/')
+	login_url = f'{domain}{provider_config.login_path}'
+	console_url = f'{domain}{provider_config.console_path}'
 	settings = load_browser_login_settings(
 		account_name,
 		provider_name,
@@ -175,6 +170,7 @@ async def login_with_credentials(
 		return None
 
 	page = None
+	capture = None
 	try:
 		page = await context.new_page()
 		await prepare_browser_page(page)
@@ -186,7 +182,9 @@ async def login_with_credentials(
 			account_name=account_name,
 		)
 
-		if not await is_logged_in(page):
+		# 预热阶段的会话不能用于验证随后提交的账号。
+		capture = BrowserAuthCapture(page, console_url, provider_config.user_info_path)
+		if not await is_logged_in(page, console_url):
 			if await has_session_cookie(page):
 				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
 			await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
@@ -197,41 +195,60 @@ async def login_with_credentials(
 				timeout_ms,
 				provider=provider_name,
 				account_name=account_name,
+				capture=capture,
 			)
 		else:
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
-		console_url = f'{provider_config.domain}/console'
-		user_profile = await verify_browser_login(page, console_url, timeout_ms)
+		user_profile = await verify_browser_login(page, console_url, timeout_ms, capture=capture)
 		if not user_profile:
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
-			print(f'[FAILED] {account_name}: Login failed - /api/user/self not verified')
+			print(f'[FAILED] {account_name}: Login failed - user session not verified')
 			debug_print(f'[INFO] {account_name}: Current URL: {page.url}')
 			debug_print(f'[INFO] {account_name}: Got cookies: {cookie_names}')
 			await save_login_screenshot(page, provider_name, account_name, 'not-authenticated')
-			await context.close()
 			return None
 
-		cookies = await context.cookies()
+		profile_email = user_profile.get('email')
+		if (
+			isinstance(profile_email, str)
+			and profile_email
+			and '@' in email
+			and profile_email.casefold() != email.casefold()
+		):
+			print(f'[FAILED] {account_name}: Browser session belongs to a different account')
+			return None
+
+		cookie_urls = [f'{domain}{provider_config.user_info_path}', f'{domain}{NEW_API_AUTH_REFRESH_PATH}']
+		if provider_config.sign_in_path:
+			cookie_urls.append(f'{domain}{provider_config.sign_in_path}')
+		cookies = await context.cookies(cookie_urls)
+		if capture.login_rejected:
+			return None
 		all_cookies = {
-			cookie.get('name'): cookie.get('value') for cookie in cookies if cookie.get('name') and cookie.get('value')
+			cookie['name']: cookie['value'] for cookie in cookies if cookie.get('name') and cookie.get('value')
 		}
 		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
+		access_token = capture.access_token
 
 		success_msg = f'[SUCCESS] {account_name}: Login successful, got {len(all_cookies)} cookies'
+		if access_token:
+			success_msg += ' + access_token'
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
-		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=access_token)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
 		if page is not None:
 			await save_login_screenshot(page, provider_name, account_name, 'login-error')
-		await context.close()
 		return None
+	finally:
+		if capture is not None:
+			capture.detach()
+		await context.close()
 
 
 def get_user_info(client, headers, user_info_url: str):
@@ -312,6 +329,10 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 				return False
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+		if response.status_code == 401:
+			print('HINT: 访问令牌无效或已过期，请在站点「设置 -> 访问令牌」重新生成（需 wallet:write 权限）')
+		elif response.status_code == 404:
+			print(f'HINT: 签到端点 {sign_in_url} 不存在，站点可能已更改 API 路径（新版 new-api 为 /api/user/checkin）')
 		return False
 
 
@@ -362,11 +383,22 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
-	all_cookies = None
+	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
+	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
+	resolved_access_token: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if account.has_access_token():
+		print(f'[INFO] {account_name}: Attempting access token login (priority)...')
+		auth_method = 'access token'
+		# ESA/Tengine WAF 对无 WAF cookie 的请求一律返回 200 HTML 拦截页（x-tengine-error:
+		# denied by http_custom），与是否携带 Authorization 无关，因此 PAT 路径同样必须先过
+		# WAF（prepare_cookies 内部按 needs_waf_cookies 决定是否启动浏览器）。
+		waf_cookies = await prepare_cookies(account_name, provider_config, {})
+		if waf_cookies is None:
+			return False, None, None
+		all_cookies = waf_cookies
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -379,6 +411,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			resolved_access_token = login_result.access_token
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -391,7 +424,9 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	# An empty cookie jar is valid for token-only accounts; None means preparation failed.
+	token = account.token or resolved_access_token
+	if all_cookies is None or (not all_cookies and not token):
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -403,6 +438,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
+		token=token,
 	)
 
 
@@ -414,6 +450,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
+	token: str | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -431,6 +468,8 @@ def run_check_in_requests(
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
 
+			is_new_api = provider_config.sign_in_path == NEW_API_CHECKIN_PATH
+			provider_domain = provider_config.domain.rstrip('/') if is_new_api else provider_config.domain
 			headers = {
 				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
 				'Accept': 'application/json, text/plain, */*',
@@ -443,17 +482,42 @@ def run_check_in_requests(
 				'Sec-Fetch-Mode': 'cors',
 				'Sec-Fetch-Site': 'same-origin',
 			}
+			if is_new_api:
+				headers = {'Accept': 'application/json'}
+				if not token and all_cookies.get(NEW_API_REFRESH_COOKIE_NAME):
+					refreshed_token, refresh_error = exchange_refresh_cookie(client, provider_domain)
+					if refreshed_token:
+						token = refreshed_token
+					else:
+						result = CheckinResult('failed', f'刷新会话令牌失败，未发送签到请求。{refresh_error}')
+						print(f'[FAILED] {account_name}: {result.message}')
+						return False, None, {'new_api_checkin': result}
 
 			api_user = api_user_override or account.api_user
-			if api_user:
+			if api_user and not (is_new_api and token):
 				headers[provider_config.api_user_key] = api_user
+			if token:
+				headers['Authorization'] = f'Bearer {token}'
 
-			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
+			user_info_url = f'{provider_domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
+
+			if is_new_api:
+				if user_info_before and user_info_before.get('success'):
+					result = execute_new_api_checkin(client, provider_domain + NEW_API_CHECKIN_PATH, headers)
+				else:
+					reason = user_info_before.get('error') if user_info_before else '无法读取账户资料'
+					result = CheckinResult('failed', f'账户资料验证失败，未发送签到请求。{reason}')
+				level = 'SUCCESS' if result.success else 'FAILED'
+				print(f'[{level}] {account_name}: {result.message}')
+				user_info_after = user_info_before
+				if result.state in ('awarded', 'confirmed'):
+					user_info_after = get_user_info(client, headers, user_info_url)
+				return result.success, user_info_before, {**(user_info_after or {}), 'new_api_checkin': result}
 
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)
@@ -510,6 +574,7 @@ async def main():
 	notification_content = []
 	current_balances = {}
 	account_check_in_details = {}
+	notified_accounts: set[str] = set()
 	need_notify = False
 	balance_changed = False
 
@@ -517,10 +582,15 @@ async def main():
 		account_key = f'account_{i + 1}'
 		try:
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+			new_api_checkin = user_info_after.get('new_api_checkin') if user_info_after else None
 			if success:
 				success_count += 1
 
-			should_notify_this_account = False
+			should_notify_this_account = new_api_checkin is not None and new_api_checkin.state in (
+				'awarded',
+				'confirmed',
+			)
+			need_notify = need_notify or should_notify_this_account
 
 			if not success:
 				should_notify_this_account = True
@@ -542,7 +612,7 @@ async def main():
 					total_before = before_quota + before_used
 					total_after = after_quota + after_used
 
-					check_in_reward = total_after - total_before
+					check_in_reward = 0 if new_api_checkin else total_after - total_before
 					usage_increase = after_used - before_used
 					balance_change = after_quota - before_quota
 
@@ -562,17 +632,21 @@ async def main():
 				account_name = account.get_display_name(i)
 				status = '[SUCCESS]' if success else '[FAIL]'
 				account_result = f'{status} {account_name}'
+				if new_api_checkin:
+					account_result += f'\n{new_api_checkin.message}'
 				if user_info_after and user_info_after.get('success'):
 					account_result += f'\n{user_info_after["display"]}'
 				elif user_info_after:
 					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
 				notification_content.append(account_result)
+				notified_accounts.add(account_name)
 
 		except Exception as e:
 			account_name = account.get_display_name(i)
 			print(f'[FAILED] {account_name} processing exception: {e}')
 			need_notify = True
 			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
+			notified_accounts.add(account_name)
 
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:
@@ -593,9 +667,11 @@ async def main():
 			if account_key in account_check_in_details:
 				detail = account_check_in_details[account_key]
 				account_name = detail['name']
-				account_result = format_check_in_notification(detail)
-				if not any(account_name in item for item in notification_content):
-					notification_content.append(account_result)
+				# Exact-name check, not substring: a short account name (e.g. "mi") is a
+				# substring of other names (e.g. "huan666-mi") and must not be skipped.
+				if account_name not in notified_accounts:
+					notification_content.append(format_check_in_notification(detail))
+					notified_accounts.add(account_name)
 
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)

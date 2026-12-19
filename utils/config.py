@@ -8,6 +8,23 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+from utils.newapi import NEW_API_REFRESH_COOKIE_NAME
+
+NEW_API_CHECKIN_PATH = '/api/user/checkin'
+
+
+def parse_cookies(cookies_data: dict | str | None) -> dict:
+	"""配置校验和请求使用相同的 Cookie 键值解析规则。"""
+	if isinstance(cookies_data, dict):
+		return cookies_data
+	cookies = {}
+	if isinstance(cookies_data, str):
+		for item in cookies_data.split(';'):
+			key, separator, value = item.strip().partition('=')
+			if separator and key.strip():
+				cookies[key.strip()] = value.strip()
+	return cookies
+
 
 @dataclass
 class ProviderConfig:
@@ -23,6 +40,7 @@ class ProviderConfig:
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
 	persist_profile: bool = False
+	console_path: str = '/console'
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -54,6 +72,7 @@ class ProviderConfig:
 			name=name,
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
+			console_path=data.get('console_path', defaults.console_path if defaults else '/console'),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
@@ -85,8 +104,9 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
-				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				login_path='/sign-in',
+				console_path='/dashboard',
+				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -151,6 +171,7 @@ class AccountConfig:
 
 	cookies: dict | str | None
 	api_user: str | None = None
+	token: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
@@ -165,11 +186,16 @@ class AccountConfig:
 		return cls(
 			cookies=data.get('cookies'),
 			api_user=data.get('api_user'),
+			token=data.get('token'),
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
 		)
+
+	def has_access_token(self) -> bool:
+		"""是否配置了访问令牌登录"""
+		return bool(self.token)
 
 	def has_login_credentials(self) -> bool:
 		"""是否配置了邮箱密码登录"""
@@ -205,19 +231,21 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
-					return None
+			has_token = bool(account_dict.get('token'))
+			has_login = account_dict.get('email') and account_dict.get('password')
+			refresh_cookie = parse_cookies(account_dict.get('cookies')).get(NEW_API_REFRESH_COOKIE_NAME)
+			has_refresh_cookie = isinstance(refresh_cookie, str) and bool(refresh_cookie.strip())
+
+			if 'api_user' not in account_dict and not (has_login or has_token or has_refresh_cookie):
+				print(
+					f'ERROR: Account {i + 1} missing required field (api_user) - only email+password, access token, or new_api_refresh cookie can omit it'
+				)
+				return None
 
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
-			has_login = account_dict.get('email') and account_dict.get('password')
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not has_cookies and not has_login and not has_token:
+				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an access token')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

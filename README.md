@@ -96,8 +96,9 @@
 **字段说明**：
 
 - `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `token`：**推荐的访问令牌方式**，站点「设置 → 访问令牌」生成的 PAT，走 `Authorization: Bearer`，不受 session 过期影响
+- `cookies` 支持旧版 session 和新版 New API 的 `new_api_refresh`，可填写 JSON 对象或 Cookie 字符串。
+- `api_user` 用于旧版 session 的 `new-api-user` 请求头。使用邮箱密码、访问令牌或新版刷新 Cookie 时可省略。
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -106,6 +107,29 @@
 - 如果未提供 `provider` 字段，默认使用 `anyrouter`（向后兼容）
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
+
+### 访问令牌登录（推荐）
+
+站点启用了访问令牌（PAT）后，无需再维护浏览器会话，直接填令牌即可：
+
+```json
+[
+  {
+    "name": "AnyRouter 主账号",
+    "token": "pat_xxxxxxxxxxxxxxxx"
+  }
+]
+```
+
+创建令牌时勾选 **个人资料 → 查看**（`profile:read`）以及 **钱包 → 查看、编辑**（`wallet:read`、`wallet:write`）。New API 站点直接使用 `Authorization: Bearer` 请求，`api_user` 可省略。建议使用专用、可撤销且设有过期时间的令牌。
+
+New API 站点先用 `GET /api/user/checkin` 查询状态，确认今日未签到后才提交一次。已签到的账号会跳过提交。提交结果不明确时，脚本只再查询一次状态。通知中的奖励取自服务端返回的签到奖励字段。
+
+### New API 刷新 Cookie 登录
+
+使用 `/api/user/checkin` 的站点可通过 `new_api_refresh` 换取短期访问令牌。刷新失败时，该账号会停止签到。服务端可能在刷新时轮换 Cookie，脚本不会自动回写 GitHub Secrets。若原值失效，请更新账号配置。定时任务推荐使用专用 PAT。
+
+### 旧版 session cookies 登录
 
 如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
 
@@ -144,7 +168,9 @@
 - 请确保每个账号的 cookies 和 API User 都是正确的
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 401 错误：优先改用 `token` 访问令牌登录；仍用 cookies 的请重新获取，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 404 错误：内置 AnyRouter 已使用 `/api/user/checkin`。自定义站点仅在上游已升级时，才需要显式设置 `sign_in_path: "/api/user/checkin"`。
+- 签到接口返回 HTML、重定向或要求 Turnstile 验证：检查服务地址是否正确，或在站点页面完成签到。脚本会报告接口响应，预检无法确认状态时会停止。
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
@@ -246,8 +272,9 @@
 **字段说明**：
 
 - `domain` (必需)：服务商的域名
-- `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `login_path` 指定浏览器登录页面，默认使用 `/login`，内置 AnyRouter 使用 `/sign-in`。
+- `console_path` 指定登录后验证会话的控制台，默认使用 `/console`，内置 AnyRouter 使用 `/dashboard`。
+- `sign_in_path` (可选)：签到 API 路径。普通自定义站点默认为 `/api/user/sign_in`；内置 AnyRouter 默认为 `/api/user/checkin`；显式设置优先。
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
 - `bypass_method` (可选)：WAF 绕过方法
@@ -273,8 +300,8 @@
 **内置配置说明**：
 
 - `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `sign_in_path: "/api/user/checkin"`（启用 New API 状态预检）
+  - PAT 直接通过 API 登录。Cookie 登录沿用浏览器会话配置。
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）
@@ -287,11 +314,65 @@
 
 ## 代理配置（可选）
 
-内置的 `agentrouter` 默认 `use_proxy: true`。如果你的运行环境访问该平台不稳定，可以在 GitHub Actions 中配置 mihomo 订阅代理。
+内置的 `agentrouter` 默认 `use_proxy: true`。如果你的运行环境访问该平台不稳定，可以在 GitHub Actions 中配置代理。
 
-在仓库 Settings -> Environments -> production -> Environment secrets 中添加：
+在仓库 Settings -> Environments -> production -> Environment secrets 中添加下面**任意一个**：
 
-- `PROXY_SUBSCRIPTION_URL`：Clash/Mihomo 订阅链接。设置后，workflow 会运行 `scripts/setup_mihomo_proxy.sh`，启动本地代理并写入 `CHECKIN_PROXY_URL`。
+- `SOFTETHER_VPN_CONFIG`：SoftEther 软件导出的 `.vpn` 文件**完整原文**，保留换行。自动导入连接，建立 VPN，并提供本地 HTTP 代理入口。
+- `PROXY_SUBSCRIPTION_URL`：Clash/Mihomo 订阅链接。设置后 workflow 会启动 mihomo 拉取订阅。
+- `PROXY_SHARE_LINKS`：直接填写节点分享链接，**一行一个**，可以填多个。设置后 workflow 会启动 sing-box，把所有节点放进一个自动测速分组（`urltest`），由 sing-box 自己选出可用节点。
+
+优先级从高到低为 **`SOFTETHER_VPN_CONFIG` → `PROXY_SUBSCRIPTION_URL` → `PROXY_SHARE_LINKS` → 已有 `CHECKIN_PROXY_URL` → 直连**。选择第一个非空配置，每次只启动一个后端；选中的后端失败后不会逐级尝试其他方式。清空高优先级 Secret 后，下次运行才会选择后面的方式。
+
+### SoftEther VPN：粘贴 `.vpn` 即可接入
+
+1. 在 SoftEther VPN Client Manager 中导出需要的连接；如果询问是否删除用户名和密码，选择**保留认证信息**。
+2. 用文本编辑器打开 `.vpn`，复制文件全部内容到 `production` 环境的 Secret **`SOFTETHER_VPN_CONFIG`**。不要额外加引号、代码块，也不要转换成 JSON/Base64。
+3. 手动运行 Actions。脚本自动下载并校验固定版本 SoftEther `v4.44-9807-rtm`，导入连接、适配 Linux 虚拟网卡、获取 DHCP/DNS，最后检测代理请求是否成功。
+
+只新增这一个必填 Secret。支持 Windows 导出的 UTF-8 BOM 和 CRLF；服务器、Hub、认证材料和证书校验设置交给 SoftEther 原生导入。GitHub 单个 Secret 上限为 48 KB。导出时移除密码、使用智能卡/交互认证，或依赖导出文件以外的本机证书材料，都不能仅靠这一个 Secret 自动连接。
+
+第一版支持 **Linux x86_64（当前 Ubuntu Actions runner）**，需要 root 或免密 sudo、`/dev/net/tun`，并通过 apt 安装缺失的编译及网络工具。VPN 服务端需要提供 **IPv4 DHCP（地址、掩码、网关、DNS）和可用的目标网络出口**；仅有 Windows 网卡静态 IP 配置的连接不适用。`.vpn` 中指定的上游代理也必须能从 runner 访问。
+
+SoftEther 客户端使用宿主网络建立隧道；HTTP 代理和 DHCP 在独立网络命名空间中运行，其唯一网络出口通过虚拟网卡通往 VPN。DNS 使用 VPN 的 DHCP 配置，该空间关闭 IPv6。宿主机的默认路由、DNS 和防火墙不作修改。VPN 断开后，已发布的代理入口请求会失败，不会绕过 VPN 直连。
+
+沿用 `PROXY_PORT`（默认 `7890`）、`PROXY_TEST_URL` 和 `PROXY_REQUIRED`。SoftEther 准备失败时，`PROXY_REQUIRED=true` 使任务失败；默认 `false` 会清理后继续签到，并清空后续 Actions 步骤的代理地址。不会自动尝试较低优先级配置。日志不输出 `.vpn` 内容或原生客户端的敏感诊断；导入后删除临时 `.vpn`，客户端运行配置保存在仅 root 可访问的目录中。异常退出会清理运行目录，任务结束时 `stop_proxy.sh` 关闭全部进程并删除本次创建的网络资源。
+
+本地 Linux 使用时，先将变量导出到 shell（只写进 `.env` 不会自动启动 VPN），再执行：
+
+```bash
+export SOFTETHER_VPN_CONFIG="$(cat /path/to/connection.vpn)"
+if PROXY_REQUIRED=true bash scripts/setup_proxy.sh; then
+  CHECKIN_PROXY_URL=http://127.0.0.1:7890 uv run checkin.py
+fi
+bash scripts/stop_proxy.sh
+```
+
+示例仅在准备成功后启动签到。支持的是单个导出连接；运行环境已有 SoftEther 客户端占用管理端口 `9930` 时会拒绝启动，避免干扰现有连接。
+
+### 分享链接与已有代理
+
+`PROXY_SHARE_LINKS` 支持两类写法：
+
+- **隧道协议分享链接**：`vless://`、`vmess://`、`trojan://`、`ss://`（Shadowsocks）、`hy2://` / `hysteria2://`（Hysteria2）
+- **普通代理服务器**：`socks://` / `socks5://` / `socks4://` / `socks4a://`、`http://` / `https://`，格式为 `协议://用户名:密码@地址:端口`
+
+链接末尾的 `#备注` 会作为节点名，可以省略；解析不了的行会被跳过并打印告警，不影响其它节点。Secret 的值就是普通多行文本，直接粘贴即可：
+
+```
+vless://00000000-0000-0000-0000-000000000000@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#节点A
+ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@203.0.113.10:8388#节点B
+socks5://user:pass@203.0.113.10:1080#节点C
+http://user:pass@203.0.113.10:8080#节点D
+```
+
+SOCKS / HTTP 这几类的用户名和密码都可以省略；`socks://` 等同 `socks5://`；`http://` 端口缺省 80，`https://` 缺省 443 并自动启用 TLS（可用 `?sni=` 和 `?insecure=1` 调整）。密码里带 `@` 或 `:` 也能正确解析，不必手动做 URL 编码。
+
+带 `plugin=` 的 Shadowsocks 插件节点（如 `obfs-local`）不支持，会被跳过。
+
+> `https://` 会被当成「HTTPS 代理服务器」来解析，所以不要把订阅链接粘进 `PROXY_SHARE_LINKS` —— 订阅链接请填 `PROXY_SUBSCRIPTION_URL`。
+
+三种自动启动方式都由 `scripts/setup_proxy.sh` 统一分发，在 Actions 中启动成功后写入 `CHECKIN_PROXY_URL`，签到脚本会自动读取。仍按平台的 `use_proxy` 配置决定是否使用代理，默认 `agentrouter=true`、`anyrouter=false`。
 
 本地运行时也可以直接使用已有代理：
 
@@ -383,6 +464,7 @@ uv run python -m cloakbrowser install
 # ANYROUTER_ACCOUNTS=[{"name":"账号1","email":"your@email.com","password":"your_password"}]
 # PROVIDERS={"agentrouter":{"domain":"https://agentrouter.org"}}
 # PROXY_SUBSCRIPTION_URL=https://example.com/sub?token=xxx
+# PROXY_SHARE_LINKS=vless://uuid@203.0.113.10:443?security=reality&pbk=xxx#节点A
 # CHECKIN_PROXY_URL=http://127.0.0.1:7890
 
 # 运行签到脚本
