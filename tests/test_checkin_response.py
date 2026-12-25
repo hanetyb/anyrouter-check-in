@@ -1,7 +1,11 @@
+import asyncio
+import json
+
 import httpx
 
-from checkin import execute_check_in, get_user_info
-from utils.config import ProviderConfig
+import checkin
+from checkin import CheckinResult, _check_in_in_browser, execute_check_in, get_user_info, parse_user_info_response
+from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, ProviderConfig
 
 
 def _client(body: str, content_type: str, status: int = 200) -> httpx.Client:
@@ -66,3 +70,157 @@ def test_json_user_info_returns_balance():
 	assert result['success'] is True
 	assert result['quota'] == 100.0
 	assert result['used_quota'] == 5.0
+
+
+def test_user_info_rejection_reports_server_message():
+	result = parse_user_info_response(200, 'application/json', '{"success": false, "message": "not allowed"}')
+
+	assert result == {'success': False, 'error': 'Failed to get user info: not allowed'}
+
+
+def test_builtin_agentrouter_uses_new_api_checkin_endpoint(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+
+	provider = AppConfig.load_from_env().providers['agentrouter']
+
+	assert provider.sign_in_path == NEW_API_CHECKIN_PATH
+	assert provider.waf_cookie_names == ['acw_tc']
+
+
+class _FakePage:
+	pass
+
+
+def _fake_browser_api(responses: list[dict]):
+	calls: list[tuple[str, str]] = []
+
+	async def fake(page, url, method='GET', headers=None):
+		calls.append((method, url))
+		return responses.pop(0)
+
+	return fake, calls
+
+
+def _browser_payload(status: int, payload: dict) -> dict:
+	return {'status': status, 'contentType': 'application/json', 'body': json.dumps(payload)}
+
+
+def test_browser_checkin_awards_when_not_checked(monkeypatch):
+	fake, calls = _fake_browser_api(
+		[
+			_browser_payload(200, {'success': True, 'data': {'enabled': True, 'stats': {'checked_in_today': False}}}),
+			_browser_payload(200, {'success': True, 'data': {'checkin_date': '2026-12-25', 'quota_awarded': 12500000}}),
+		]
+	)
+	monkeypatch.setattr(checkin, '_browser_api', fake)
+	provider = ProviderConfig(name='p', domain='https://example.com', sign_in_path=NEW_API_CHECKIN_PATH)
+
+	result = asyncio.run(
+		_check_in_in_browser(_FakePage(), provider, 'https://example.com', {'Accept': 'application/json'})
+	)
+
+	assert result.state == 'awarded'
+	assert '12500000' in result.message
+	assert calls == [('GET', 'https://example.com/api/user/checkin'), ('POST', 'https://example.com/api/user/checkin')]
+
+
+def test_browser_checkin_does_not_post_when_already_checked(monkeypatch):
+	fake, calls = _fake_browser_api(
+		[_browser_payload(200, {'success': True, 'data': {'enabled': True, 'stats': {'checked_in_today': True}}})]
+	)
+	monkeypatch.setattr(checkin, '_browser_api', fake)
+	provider = ProviderConfig(name='p', domain='https://example.com', sign_in_path=NEW_API_CHECKIN_PATH)
+
+	result = asyncio.run(_check_in_in_browser(_FakePage(), provider, 'https://example.com', {}))
+
+	assert result.state == 'already_checked'
+	assert result.success
+	assert [method for method, _ in calls] == ['GET']
+
+
+def test_browser_checkin_reports_disabled_feature_without_posting(monkeypatch):
+	fake, calls = _fake_browser_api([_browser_payload(200, {'success': True, 'data': {'enabled': False}})])
+	monkeypatch.setattr(checkin, '_browser_api', fake)
+	provider = ProviderConfig(name='p', domain='https://example.com', sign_in_path=NEW_API_CHECKIN_PATH)
+
+	result = asyncio.run(_check_in_in_browser(_FakePage(), provider, 'https://example.com', {}))
+
+	assert result.state == 'failed'
+	assert '未启用' in result.message
+	assert [method for method, _ in calls] == ['GET']
+
+
+def test_browser_checkin_supports_legacy_sign_in_endpoint(monkeypatch):
+	fake, calls = _fake_browser_api([_browser_payload(200, {'success': True})])
+	monkeypatch.setattr(checkin, '_browser_api', fake)
+	provider = ProviderConfig(name='p', domain='https://example.com', sign_in_path='/api/user/sign_in')
+
+	result = asyncio.run(_check_in_in_browser(_FakePage(), provider, 'https://example.com', {}))
+
+	assert result.state == 'confirmed'
+	assert calls == [('POST', 'https://example.com/api/user/sign_in')]
+
+
+def test_check_in_account_retries_in_browser_when_waf_blocks_api(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	account = AccountConfig(cookies={'session': 'sid', 'new-api-user': '1'}, api_user='1', provider='agentrouter')
+
+	async def fake_prepare(_account_name, _provider, user_cookies):
+		return {'acw_tc': 'waf', **user_cookies}
+
+	waf_error = {
+		'success': False,
+		'error': 'Failed to get user info: HTTP 200 returned HTML instead of JSON (WAF challenge page?)',
+	}
+	monkeypatch.setattr(checkin, 'prepare_cookies', fake_prepare)
+	monkeypatch.setattr(checkin, 'run_check_in_requests', lambda *args, **kwargs: (False, waf_error, None))
+	captured: dict = {}
+
+	async def fake_browser(account_name, provider_config, user_cookies, *, api_user=None, token=None):
+		captured.update(
+			account_name=account_name, provider=provider_config.name, cookies=user_cookies, api_user=api_user
+		)
+		return (
+			True,
+			{'success': True, 'quota': 1.0, 'used_quota': 0.0},
+			{'success': True, 'quota': 26.0, 'used_quota': 0.0, 'new_api_checkin': CheckinResult('awarded', 'ok')},
+		)
+
+	monkeypatch.setattr(checkin, 'run_check_in_with_browser', fake_browser)
+
+	success, _before, after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
+
+	assert success is True
+	assert after['new_api_checkin'].state == 'awarded'
+	assert captured['provider'] == 'agentrouter'
+	assert captured['api_user'] == '1'
+	assert captured['cookies'] == {'session': 'sid', 'new-api-user': '1'}
+
+
+def test_check_in_account_keeps_http_result_when_waf_is_not_involved(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	account = AccountConfig(cookies={'session': 'sid'}, api_user='1', provider='agentrouter')
+
+	async def fake_prepare(_account_name, _provider, user_cookies):
+		return {'acw_tc': 'waf', **user_cookies}
+
+	async def unexpected(*args, **kwargs):
+		raise AssertionError('browser retry must not run')
+
+	monkeypatch.setattr(checkin, 'prepare_cookies', fake_prepare)
+	monkeypatch.setattr(
+		checkin, 'run_check_in_requests', lambda *args, **kwargs: (False, {'success': False, 'error': 'HTTP 401'}, None)
+	)
+	monkeypatch.setattr(checkin, 'run_check_in_with_browser', unexpected)
+
+	success, before, _after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
+
+	assert success is False
+	assert before['error'] == 'HTTP 401'
+
+
+def test_cookie_matches_host():
+	assert checkin._cookie_matches_host({'domain': 'agentrouter.org'}, 'agentrouter.org')
+	assert checkin._cookie_matches_host({'domain': '.agentrouter.org'}, 'agentrouter.org')
+	assert checkin._cookie_matches_host({'domain': ''}, 'agentrouter.org')
+	assert not checkin._cookie_matches_host({'domain': 'github.com'}, 'agentrouter.org')

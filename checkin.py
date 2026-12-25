@@ -9,6 +9,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -40,6 +41,9 @@ from utils.newapi import (
 	NEW_API_AUTH_REFRESH_PATH,
 	NEW_API_REFRESH_COOKIE_NAME,
 	CheckinResult,
+	_read_award,
+	_read_response,
+	_status_from_response,
 	exchange_refresh_cookie,
 	execute_new_api_checkin,
 )
@@ -105,15 +109,21 @@ async def get_waf_cookies_with_browser(
 		await wait_for_waf_ready(page)
 
 		cookies = await page.context.cookies()
+		host = urlsplit(login_url).hostname or ''
 
+		# Forward every cookie the site set (e.g. acw_sc__v2 computed by the WAF challenge),
+		# not only the configured names; the required names are still validated below.
 		waf_cookies = {}
 		for cookie in cookies:
 			cookie_name = cookie.get('name')
 			cookie_value = cookie.get('value')
-			if cookie_name in required_cookies and cookie_value is not None:
+			if cookie_name and cookie_value is not None and _cookie_matches_host(cookie, host):
 				waf_cookies[cookie_name] = cookie_value
+		debug_print(f'[DEBUG] {account_name}: Browser cookies: {sorted(waf_cookies)}')
 
-		print(f'[INFO] {account_name}: Got {len(waf_cookies)} WAF cookies')
+		print(
+			f'[INFO] {account_name}: Got {sum(1 for c in required_cookies if c in waf_cookies)}/{len(required_cookies)} WAF cookies'
+		)
 
 		missing_cookies = [c for c in required_cookies if c not in waf_cookies]
 
@@ -251,41 +261,201 @@ async def login_with_credentials(
 		await context.close()
 
 
+WAF_BLOCKED_MARKER = 'WAF challenge page'
+
+
+def parse_user_info_response(status: int, content_type: str, body: str) -> dict:
+	"""解析 /api/user/self 的响应（HTTP 客户端与浏览器内请求共用）。"""
+	if status != 200:
+		return {'success': False, 'error': f'Failed to get user info: HTTP {status}'}
+	# A 200 with an HTML body is a WAF challenge page or the SPA shell, not the API.
+	mime = content_type.partition(';')[0].strip().lower()
+	if mime in ('text/html', 'application/xhtml+xml'):
+		return {
+			'success': False,
+			'error': f'Failed to get user info: HTTP 200 returned HTML instead of JSON ({WAF_BLOCKED_MARKER}?)',
+		}
+	try:
+		data = json.loads(body)
+	except ValueError:
+		return {
+			'success': False,
+			'error': f'Failed to get user info: HTTP 200 returned a non-JSON body ({WAF_BLOCKED_MARKER}?)',
+		}
+	if not isinstance(data, dict) or not data.get('success'):
+		message = data.get('message') if isinstance(data, dict) else None
+		return {'success': False, 'error': f'Failed to get user info: {message or "request rejected"}'}
+	user_data = data.get('data') or {}
+	quota = round(user_data.get('quota', 0) / 500000, 2)
+	used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+	return {
+		'success': True,
+		'quota': quota,
+		'used_quota': used_quota,
+		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+	}
+
+
+def waf_blocked(user_info: dict | None) -> bool:
+	"""判断用户信息请求是否被 WAF 的 HTML 拦截页挡回。"""
+	return isinstance(user_info, dict) and WAF_BLOCKED_MARKER in str(user_info.get('error', ''))
+
+
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
 		response = client.get(user_info_url, headers=headers, timeout=30)
-
-		if response.status_code == 200:
-			# A 200 with an HTML body is a WAF challenge page or the SPA shell, not the API.
-			# Never try to parse it as JSON: the real API always answers with JSON.
-			mime = response.headers.get('Content-Type', '').partition(';')[0].strip().lower()
-			if mime in ('text/html', 'application/xhtml+xml'):
-				return {
-					'success': False,
-					'error': 'Failed to get user info: HTTP 200 returned HTML instead of JSON (WAF challenge page?), '
-					'enable bypass_method=waf_cookies for this provider',
-				}
-			data = response.json()
-			if data.get('success'):
-				user_data = data.get('data', {})
-				quota = round(user_data.get('quota', 0) / 500000, 2)
-				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-				return {
-					'success': True,
-					'quota': quota,
-					'used_quota': used_quota,
-					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
-	except ValueError:
-		return {
-			'success': False,
-			'error': 'Failed to get user info: HTTP 200 returned a non-JSON body (WAF challenge page?), '
-			'enable bypass_method=waf_cookies for this provider',
-		}
+		return parse_user_info_response(response.status_code, response.headers.get('Content-Type', ''), response.text)
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+
+
+def _cookie_matches_host(cookie: dict, host: str) -> bool:
+	domain = str(cookie.get('domain', '')).lstrip('.')
+	return not domain or not host or host == domain or host.endswith('.' + domain)
+
+
+_API_FETCH_JS = """
+async ({ url, method, headers }) => {
+	const response = await fetch(url, { method, headers, credentials: 'include' });
+	return {
+		status: response.status,
+		contentType: response.headers.get('content-type') || '',
+		body: await response.text(),
+	};
+}
+"""
+
+
+async def _browser_api(page, url: str, method: str = 'GET', headers: dict | None = None) -> dict:
+	"""从已通过 WAF 的页面内发起 API 请求，返回 {status, contentType, body}。"""
+	return await page.evaluate(_API_FETCH_JS, {'url': url, 'method': method, 'headers': headers or {}})
+
+
+def _response_from_browser(payload: dict) -> httpx.Response:
+	return httpx.Response(
+		payload.get('status', 0),
+		headers={'Content-Type': payload.get('contentType', '')},
+		text=payload.get('body', ''),
+	)
+
+
+def _user_info_from_browser(payload: dict) -> dict:
+	return parse_user_info_response(payload.get('status', 0), payload.get('contentType', ''), payload.get('body', ''))
+
+
+async def _check_in_in_browser(page, provider_config, domain: str, headers: dict) -> CheckinResult:
+	"""与 execute_new_api_checkin / execute_check_in 等价，但请求从页面内发出。"""
+	url = f'{domain}{provider_config.sign_in_path}'
+	if provider_config.sign_in_path != NEW_API_CHECKIN_PATH:
+		response = _response_from_browser(
+			await _browser_api(
+				page, url, 'POST', {**headers, 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
+			)
+		)
+		if response.status_code != 200:
+			return CheckinResult('failed', f'HTTP {response.status_code}')
+		try:
+			result = response.json()
+		except ValueError:
+			return CheckinResult('failed', '签到接口返回了非 JSON 响应')
+		if not isinstance(result, dict):
+			return CheckinResult('failed', '签到接口返回了无法识别的结果')
+		if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
+			return CheckinResult('confirmed', '签到接口返回成功')
+		error_msg = str(result.get('msg', result.get('message', 'Unknown error'))).lower()
+		if any(
+			keyword in error_msg for keyword in ('已经签到', '已签到', '重复签到', 'already checked', 'already signed')
+		):
+			return CheckinResult('already_checked', '今日已签到')
+		return CheckinResult('failed', f'签到接口返回业务失败: {error_msg[:80]}')
+
+	checked, reason = _status_from_response(_response_from_browser(await _browser_api(page, url, 'GET', headers)))
+	if checked is None:
+		return CheckinResult('failed', f'预检失败，未发送签到请求。{reason}')
+	if checked:
+		return CheckinResult('already_checked', '今日已签到')
+	payload, reason = _read_response(_response_from_browser(await _browser_api(page, url, 'POST', headers)))
+	if payload is not None:
+		award = _read_award(payload)
+		if award is not None:
+			day, quota = award
+			return CheckinResult('awarded', f'{day} 签到成功，获得 {quota} 额度')
+		reason = '提交响应缺少有效的签到日期或奖励'
+	checked, read_reason = _status_from_response(_response_from_browser(await _browser_api(page, url, 'GET', headers)))
+	if checked:
+		return CheckinResult('confirmed', '已确认今日签到，无法确认本次提交是否发放奖励')
+	if checked is None:
+		return CheckinResult('failed', f'{reason}。复查失败，签到结果未知。{read_reason}')
+	return CheckinResult('failed', f'{reason}。复查显示今日尚未签到')
+
+
+async def run_check_in_with_browser(
+	account_name: str,
+	provider_config,
+	user_cookies: dict,
+	*,
+	api_user: str | None = None,
+	token: str | None = None,
+) -> tuple[bool, dict | None, dict | None]:
+	"""直连 API 被 WAF 挡回时，在已通过 WAF 的浏览器里重做一遍查询与签到。"""
+	print(f'[PROCESSING] {account_name}: Retrying inside the browser to pass the WAF...')
+	launch_kwargs: dict = {'headless': True}
+	proxy = get_playwright_proxy(use_proxy=provider_config.use_proxy)
+	if proxy:
+		launch_kwargs['proxy'] = proxy
+	browser = await launch_async(**launch_kwargs)
+	try:
+		page = await browser.new_page()
+		await prepare_browser_page(page)
+		login_url = f'{provider_config.domain}{provider_config.login_path}'
+		await page.goto(login_url, wait_until='domcontentloaded')
+		await wait_for_waf_ready(page)
+		if user_cookies:
+			parts = urlsplit(login_url)
+			origin = f'{parts.scheme}://{parts.netloc}'
+			await page.context.add_cookies(
+				[
+					{'name': name, 'value': str(value), 'url': origin}
+					for name, value in user_cookies.items()
+					if value is not None
+				]
+			)
+		headers = {'Accept': 'application/json'}
+		if api_user and not token:
+			headers[provider_config.api_user_key] = str(api_user)
+		if token:
+			headers['Authorization'] = f'Bearer {token}'
+
+		domain = provider_config.domain.rstrip('/')
+		user_info_url = f'{domain}{provider_config.user_info_path}'
+		user_info_before = _user_info_from_browser(await _browser_api(page, user_info_url, headers=headers))
+		if user_info_before.get('success'):
+			print(user_info_before['display'])
+		else:
+			print(user_info_before.get('error', 'Unknown error'))
+		if not user_info_before.get('success'):
+			return False, user_info_before, None
+
+		new_api_checkin = None
+		success = True
+		if provider_config.sign_in_path:
+			new_api_checkin = await _check_in_in_browser(page, provider_config, domain, headers)
+			level = 'SUCCESS' if new_api_checkin.success else 'FAILED'
+			print(f'[{level}] {account_name}: {new_api_checkin.message}')
+			success = new_api_checkin.success
+		else:
+			print(f'[INFO] {account_name}: Provider has no check-in endpoint, balance read only')
+
+		user_info_after = user_info_before
+		if new_api_checkin and new_api_checkin.state in ('awarded', 'confirmed'):
+			user_info_after = _user_info_from_browser(await _browser_api(page, user_info_url, headers=headers))
+		return success, user_info_before, {**(user_info_after or {}), 'new_api_checkin': new_api_checkin}
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Browser check-in failed: {str(e)[:120]}')
+		return False, None, None
+	finally:
+		await browser.close()
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -400,6 +570,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
 	all_cookies: dict | None = None
+	user_cookies: dict = {}
 	resolved_api_user: str | None = None
 	resolved_access_token: str | None = None
 	auth_method = None
@@ -446,7 +617,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
-	return run_check_in_requests(
+	result = run_check_in_requests(
 		all_cookies,
 		account,
 		account_name,
@@ -455,6 +626,18 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		use_proxy=provider_config.use_proxy,
 		token=token,
 	)
+	success, user_info_before, user_info_after = result
+	if not success and (waf_blocked(user_info_before) or waf_blocked(user_info_after)):
+		# Direct API calls were answered with a WAF HTML page even with the WAF cookies;
+		# repeat the whole check-in from inside a browser that already passed the WAF.
+		return await run_check_in_with_browser(
+			account_name,
+			provider_config,
+			user_cookies,
+			api_user=resolved_api_user or account.api_user,
+			token=token,
+		)
+	return result
 
 
 def run_check_in_requests(

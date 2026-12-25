@@ -57,11 +57,7 @@ def _read_response(response: httpx.Response) -> tuple[dict | None, str]:
 	return payload, ''
 
 
-def _read_status(client: httpx.Client, url: str, headers: dict) -> tuple[bool | None, str]:
-	try:
-		response = client.get(url, headers=headers)
-	except httpx.RequestError as error:
-		return None, f'无法查询签到状态 ({type(error).__name__})'
+def _status_from_response(response: httpx.Response) -> tuple[bool | None, str]:
 	payload, reason = _read_response(response)
 	if payload is None:
 		return None, reason
@@ -75,6 +71,14 @@ def _read_status(client: httpx.Client, url: str, headers: dict) -> tuple[bool | 
 	if type(checked) is not bool:
 		return None, '签到接口缺少今日签到状态'
 	return checked, ''
+
+
+def _read_status(client: httpx.Client, url: str, headers: dict) -> tuple[bool | None, str]:
+	try:
+		response = client.get(url, headers=headers)
+	except httpx.RequestError as error:
+		return None, f'无法查询签到状态 ({type(error).__name__})'
+	return _status_from_response(response)
 
 
 def _read_award(payload: dict) -> tuple[str, int] | None:

@@ -108,7 +108,7 @@ def test_provider_defaults_keep_legacy_custom_and_explicit_paths(monkeypatch):
 	assert providers['explicit'].sign_in_path == '/custom'
 	assert providers['manual_disabled'].sign_in_path is None
 	assert providers['anyrouter'].sign_in_path == '/api/user/checkin'
-	assert providers['agentrouter'].sign_in_path is None
+	assert providers['agentrouter'].sign_in_path == '/api/user/checkin'
 	assert ProviderConfig(name='legacy', domain='https://legacy.example.com').sign_in_path == '/api/user/sign_in'
 
 
