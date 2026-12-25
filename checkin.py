@@ -333,7 +333,9 @@ def _cookie_matches_host(cookie: dict, host: str) -> bool:
 	return not domain or not host or host == domain or host.endswith('.' + domain)
 
 
-async def _browser_api(page, url: str, method: str = 'GET', headers: dict | None = None) -> dict:
+async def _browser_api(
+	page, url: str, method: str = 'GET', headers: dict | None = None, *, account_name: str = ''
+) -> dict:
 	"""用页面导航访问 API，返回 {status, contentType, body}（带超时，避免卡死）。
 
 	WAF 会拦住页面内发起的 fetch，但导航请求走浏览器完整网络栈，WAF 的 JS 挑战能自动完成；
@@ -355,6 +357,10 @@ async def _browser_api(page, url: str, method: str = 'GET', headers: dict | None
 		content_type = response.headers.get('content-type', '')
 		body = await asyncio.wait_for(response.text(), timeout=60)
 		if 'text/html' in content_type.lower():
+			title = await page.title()
+			print(f'[WARN] WAF challenge page received for {url} (title: {title!r}, {len(body)} bytes)')
+			debug_print(f'[DEBUG] Challenge page body: {" ".join(body.split())[:700]}')
+			await save_login_screenshot(page, 'waf', account_name or 'account', 'challenge')
 			# The WAF answered with its JS challenge page. The browser executes it and reloads
 			# the same URL; wait for the final document to become the JSON body.
 			deadline = time.monotonic() + 90
@@ -393,7 +399,9 @@ def _user_info_from_browser(payload: dict) -> dict:
 	return parse_user_info_response(payload.get('status', 0), payload.get('contentType', ''), payload.get('body', ''))
 
 
-async def _check_in_in_browser(page, provider_config, domain: str, headers: dict) -> CheckinResult:
+async def _check_in_in_browser(
+	page, provider_config, domain: str, headers: dict, account_name: str = ''
+) -> CheckinResult:
 	"""与 execute_new_api_checkin / execute_check_in 等价，但请求从页面内发出。"""
 	url = f'{domain}{provider_config.sign_in_path}'
 	if provider_config.sign_in_path != NEW_API_CHECKIN_PATH:
@@ -419,19 +427,25 @@ async def _check_in_in_browser(page, provider_config, domain: str, headers: dict
 			return CheckinResult('already_checked', '今日已签到')
 		return CheckinResult('failed', f'签到接口返回业务失败: {error_msg[:80]}')
 
-	checked, reason = _status_from_response(_response_from_browser(await _browser_api(page, url, 'GET', headers)))
+	checked, reason = _status_from_response(
+		_response_from_browser(await _browser_api(page, url, 'GET', headers, account_name=account_name))
+	)
 	if checked is None:
 		return CheckinResult('failed', f'预检失败，未发送签到请求。{reason}')
 	if checked:
 		return CheckinResult('already_checked', '今日已签到')
-	payload, reason = _read_response(_response_from_browser(await _browser_api(page, url, 'POST', headers)))
+	payload, reason = _read_response(
+		_response_from_browser(await _browser_api(page, url, 'POST', headers, account_name=account_name))
+	)
 	if payload is not None:
 		award = _read_award(payload)
 		if award is not None:
 			day, quota = award
 			return CheckinResult('awarded', f'{day} 签到成功，获得 {quota} 额度')
 		reason = '提交响应缺少有效的签到日期或奖励'
-	checked, read_reason = _status_from_response(_response_from_browser(await _browser_api(page, url, 'GET', headers)))
+	checked, read_reason = _status_from_response(
+		_response_from_browser(await _browser_api(page, url, 'GET', headers, account_name=account_name))
+	)
 	if checked:
 		return CheckinResult('confirmed', '已确认今日签到，无法确认本次提交是否发放奖励')
 	if checked is None:
@@ -488,7 +502,9 @@ async def run_check_in_with_browser(
 
 		domain = provider_config.domain.rstrip('/')
 		user_info_url = f'{domain}{provider_config.user_info_path}'
-		user_info_before = _user_info_from_browser(await _browser_api(page, user_info_url, headers=headers))
+		user_info_before = _user_info_from_browser(
+			await _browser_api(page, user_info_url, headers=headers, account_name=account_name)
+		)
 		print(f'[INFO] {account_name}: In-browser user info status: {user_info_before.get("success")}')
 		if user_info_before.get('success'):
 			print(user_info_before['display'])
@@ -500,7 +516,7 @@ async def run_check_in_with_browser(
 		new_api_checkin = None
 		success = True
 		if provider_config.sign_in_path:
-			new_api_checkin = await _check_in_in_browser(page, provider_config, domain, headers)
+			new_api_checkin = await _check_in_in_browser(page, provider_config, domain, headers, account_name)
 			level = 'SUCCESS' if new_api_checkin.success else 'FAILED'
 			print(f'[{level}] {account_name}: {new_api_checkin.message}')
 			success = new_api_checkin.success
@@ -509,7 +525,9 @@ async def run_check_in_with_browser(
 
 		user_info_after = user_info_before
 		if new_api_checkin and new_api_checkin.state in ('awarded', 'confirmed'):
-			user_info_after = _user_info_from_browser(await _browser_api(page, user_info_url, headers=headers))
+			user_info_after = _user_info_from_browser(
+				await _browser_api(page, user_info_url, headers=headers, account_name=account_name)
+			)
 		return success, user_info_before, {**(user_info_after or {}), 'new_api_checkin': new_api_checkin}
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Browser check-in failed: {type(e).__name__}: {str(e)[:120]}')

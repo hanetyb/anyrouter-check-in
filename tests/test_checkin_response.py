@@ -94,7 +94,7 @@ class _FakePage:
 def _fake_browser_api(responses: list[dict]):
 	calls: list[tuple[str, str]] = []
 
-	async def fake(page, url, method='GET', headers=None):
+	async def fake(page, url, method='GET', headers=None, **kwargs):
 		calls.append((method, url))
 		return responses.pop(0)
 
