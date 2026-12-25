@@ -332,23 +332,33 @@ def _cookie_matches_host(cookie: dict, host: str) -> bool:
 	return not domain or not host or host == domain or host.endswith('.' + domain)
 
 
-_API_FETCH_JS = """
-async ({ url, method, headers }) => {
-	const response = await fetch(url, { method, headers, credentials: 'include' });
-	return {
-		status: response.status,
-		contentType: response.headers.get('content-type') || '',
-		body: await response.text(),
-	};
-}
-"""
-
-
 async def _browser_api(page, url: str, method: str = 'GET', headers: dict | None = None) -> dict:
-	"""从已通过 WAF 的页面内发起 API 请求，返回 {status, contentType, body}（带超时，避免卡死）。"""
-	return await asyncio.wait_for(
-		page.evaluate(_API_FETCH_JS, {'url': url, 'method': method, 'headers': headers or {}}), timeout=60
-	)
+	"""用页面导航访问 API，返回 {status, contentType, body}（带超时，避免卡死）。
+
+	WAF 会拦住页面内发起的 fetch，但导航请求走浏览器完整网络栈，WAF 的 JS 挑战能自动完成；
+	通过 route 为导航请求补上 New-Api-User 等请求头。
+	"""
+	extra = {k: str(v) for k, v in (headers or {}).items()}
+
+	async def handler(route, request):
+		merged = {**request.headers, **extra}
+		merged.pop('content-length', None)
+		if method == 'POST':
+			await route.continue_(headers=merged, method='POST', post_data='')
+		else:
+			await route.continue_(headers=merged)
+
+	await page.route(url, handler)
+	try:
+		response = await asyncio.wait_for(page.goto(url, wait_until='commit', timeout=60_000), timeout=75)
+		body = await asyncio.wait_for(response.text(), timeout=60)
+		return {
+			'status': response.status,
+			'contentType': response.headers.get('content-type', ''),
+			'body': body,
+		}
+	finally:
+		await page.unroute(url, handler)
 
 
 async def close_prepared_browser(prepared) -> None:
