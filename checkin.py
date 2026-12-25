@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -351,12 +352,20 @@ async def _browser_api(page, url: str, method: str = 'GET', headers: dict | None
 	await page.route(url, handler)
 	try:
 		response = await asyncio.wait_for(page.goto(url, wait_until='commit', timeout=60_000), timeout=75)
+		content_type = response.headers.get('content-type', '')
 		body = await asyncio.wait_for(response.text(), timeout=60)
-		return {
-			'status': response.status,
-			'contentType': response.headers.get('content-type', ''),
-			'body': body,
-		}
+		if 'text/html' in content_type.lower():
+			# The WAF answered with its JS challenge page. The browser executes it and reloads
+			# the same URL; wait for the final document to become the JSON body.
+			deadline = time.monotonic() + 90
+			while time.monotonic() < deadline:
+				await asyncio.sleep(1.5)
+				text = await page.evaluate('document.body ? document.body.innerText : ""')
+				if text and text.strip().startswith('{'):
+					debug_print('[DEBUG] WAF challenge passed after reload, got JSON document')
+					return {'status': 200, 'contentType': 'application/json', 'body': text.strip()}
+			print('[WARN] WAF challenge page did not resolve to a JSON document within 90s')
+		return {'status': response.status, 'contentType': content_type, 'body': body}
 	finally:
 		await page.unroute(url, handler)
 
