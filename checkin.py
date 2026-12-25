@@ -84,14 +84,28 @@ def generate_balance_hash(balances):
 	return hashlib.sha256(balance_json.encode('utf-8')).hexdigest()[:16]
 
 
+class PreparedCookies(dict):
+	"""WAF cookies plus the browser page that already passed the WAF.
+
+	The page is kept open so that an in-browser retry does not have to launch a second
+	browser (which can hang on CI). The caller is responsible for closing it.
+	"""
+
+	def __init__(self, cookies: dict, *, browser=None, page=None):
+		super().__init__(cookies)
+		self.browser = browser
+		self.page = page
+
+
 async def get_waf_cookies_with_browser(
 	account_name: str,
 	login_url: str,
 	required_cookies: list[str],
 	*,
 	use_proxy: bool = False,
+	user_cookies: dict | None = None,
 ):
-	"""使用浏览器获取 WAF cookies"""
+	"""使用浏览器获取 WAF cookies；传入 user_cookies 时保持浏览器打开以便页面内重试"""
 	print(f'[PROCESSING] {account_name}: Starting browser to get WAF cookies...')
 
 	launch_kwargs: dict = {'headless': True}
@@ -133,6 +147,9 @@ async def get_waf_cookies_with_browser(
 			return None
 
 		print(f'[SUCCESS] {account_name}: Successfully got all WAF cookies')
+		if user_cookies:
+			print(f'[INFO] {account_name}: Keeping the browser open for a possible in-browser retry')
+			return PreparedCookies(waf_cookies, browser=browser, page=page)
 		await browser.close()
 		return waf_cookies
 
@@ -328,8 +345,21 @@ async ({ url, method, headers }) => {
 
 
 async def _browser_api(page, url: str, method: str = 'GET', headers: dict | None = None) -> dict:
-	"""从已通过 WAF 的页面内发起 API 请求，返回 {status, contentType, body}。"""
-	return await page.evaluate(_API_FETCH_JS, {'url': url, 'method': method, 'headers': headers or {}})
+	"""从已通过 WAF 的页面内发起 API 请求，返回 {status, contentType, body}（带超时，避免卡死）。"""
+	return await asyncio.wait_for(
+		page.evaluate(_API_FETCH_JS, {'url': url, 'method': method, 'headers': headers or {}}), timeout=60
+	)
+
+
+async def close_prepared_browser(prepared) -> None:
+	browser = getattr(prepared, 'browser', None)
+	if browser is not None:
+		prepared.browser = None
+		prepared.page = None
+		try:
+			await browser.close()
+		except Exception as e:  # nosec B110
+			debug_print(f'[DEBUG] Error while closing the WAF browser: {e}')
 
 
 def _response_from_browser(payload: dict) -> httpx.Response:
@@ -397,20 +427,30 @@ async def run_check_in_with_browser(
 	*,
 	api_user: str | None = None,
 	token: str | None = None,
+	page=None,
 ) -> tuple[bool, dict | None, dict | None]:
-	"""直连 API 被 WAF 挡回时，在已通过 WAF 的浏览器里重做一遍查询与签到。"""
+	"""直连 API 被 WAF 挡回时，在已通过 WAF 的浏览器里重做一遍查询与签到。
+
+	`page` 可以传入获取 WAF cookies 时已经打开并通过 WAF 的页面，避免再启动一个浏览器。
+	"""
 	print(f'[PROCESSING] {account_name}: Retrying inside the browser to pass the WAF...')
-	launch_kwargs: dict = {'headless': True}
-	proxy = get_playwright_proxy(use_proxy=provider_config.use_proxy)
-	if proxy:
-		launch_kwargs['proxy'] = proxy
-	browser = await launch_async(**launch_kwargs)
+	browser = None
+	owns_browser = page is None
 	try:
-		page = await browser.new_page()
-		await prepare_browser_page(page)
-		login_url = f'{provider_config.domain}{provider_config.login_path}'
-		await page.goto(login_url, wait_until='domcontentloaded')
-		await wait_for_waf_ready(page)
+		if page is None:
+			launch_kwargs: dict = {'headless': True}
+			proxy = get_playwright_proxy(use_proxy=provider_config.use_proxy)
+			if proxy:
+				launch_kwargs['proxy'] = proxy
+			browser = await launch_async(**launch_kwargs)
+			page = await browser.new_page()
+			await prepare_browser_page(page)
+			login_url = f'{provider_config.domain}{provider_config.login_path}'
+			await page.goto(login_url, wait_until='domcontentloaded')
+			await wait_for_waf_ready(page)
+		else:
+			login_url = page.url or f'{provider_config.domain}{provider_config.login_path}'
+		print(f'[INFO] {account_name}: Browser ready, calling the API from inside the page')
 		if user_cookies:
 			parts = urlsplit(login_url)
 			origin = f'{parts.scheme}://{parts.netloc}'
@@ -430,6 +470,7 @@ async def run_check_in_with_browser(
 		domain = provider_config.domain.rstrip('/')
 		user_info_url = f'{domain}{provider_config.user_info_path}'
 		user_info_before = _user_info_from_browser(await _browser_api(page, user_info_url, headers=headers))
+		print(f'[INFO] {account_name}: In-browser user info status: {user_info_before.get("success")}')
 		if user_info_before.get('success'):
 			print(user_info_before['display'])
 		else:
@@ -452,10 +493,11 @@ async def run_check_in_with_browser(
 			user_info_after = _user_info_from_browser(await _browser_api(page, user_info_url, headers=headers))
 		return success, user_info_before, {**(user_info_after or {}), 'new_api_checkin': new_api_checkin}
 	except Exception as e:
-		print(f'[FAILED] {account_name}: Browser check-in failed: {str(e)[:120]}')
+		print(f'[FAILED] {account_name}: Browser check-in failed: {type(e).__name__}: {str(e)[:120]}')
 		return False, None, None
 	finally:
-		await browser.close()
+		if owns_browser and browser is not None:
+			await browser.close()
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -469,6 +511,7 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 			login_url,
 			provider_config.waf_cookie_names,
 			use_proxy=provider_config.use_proxy,
+			user_cookies=user_cookies,
 		)
 		if not waf_cookies:
 			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
@@ -617,27 +660,34 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
-	result = run_check_in_requests(
-		all_cookies,
-		account,
-		account_name,
-		provider_config,
-		api_user_override=resolved_api_user,
-		use_proxy=provider_config.use_proxy,
-		token=token,
-	)
-	success, user_info_before, user_info_after = result
-	if not success and (waf_blocked(user_info_before) or waf_blocked(user_info_after)):
-		# Direct API calls were answered with a WAF HTML page even with the WAF cookies;
-		# repeat the whole check-in from inside a browser that already passed the WAF.
-		return await run_check_in_with_browser(
+	try:
+		result = run_check_in_requests(
+			all_cookies,
+			account,
 			account_name,
 			provider_config,
-			user_cookies,
-			api_user=resolved_api_user or account.api_user,
+			api_user_override=resolved_api_user,
+			use_proxy=provider_config.use_proxy,
 			token=token,
 		)
-	return result
+		success, user_info_before, user_info_after = result
+		if not success and (waf_blocked(user_info_before) or waf_blocked(user_info_after)):
+			# Direct API calls were answered with a WAF HTML page even with the WAF cookies;
+			# repeat the whole check-in inside the browser page that already passed the WAF.
+			return await asyncio.wait_for(
+				run_check_in_with_browser(
+					account_name,
+					provider_config,
+					user_cookies,
+					api_user=resolved_api_user or account.api_user,
+					token=token,
+					page=getattr(all_cookies, 'page', None),
+				),
+				timeout=300,
+			)
+		return result
+	finally:
+		await close_prepared_browser(all_cookies)
 
 
 def run_check_in_requests(

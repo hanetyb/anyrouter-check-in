@@ -176,10 +176,11 @@ def test_check_in_account_retries_in_browser_when_waf_blocks_api(monkeypatch):
 	monkeypatch.setattr(checkin, 'run_check_in_requests', lambda *args, **kwargs: (False, waf_error, None))
 	captured: dict = {}
 
-	async def fake_browser(account_name, provider_config, user_cookies, *, api_user=None, token=None):
+	async def fake_browser(account_name, provider_config, user_cookies, *, api_user=None, token=None, page=None):
 		captured.update(
 			account_name=account_name, provider=provider_config.name, cookies=user_cookies, api_user=api_user
 		)
+		assert page is None  # prepare_cookies returned plain cookies, so no page can be reused
 		return (
 			True,
 			{'success': True, 'quota': 1.0, 'used_quota': 0.0},
@@ -224,3 +225,42 @@ def test_cookie_matches_host():
 	assert checkin._cookie_matches_host({'domain': '.agentrouter.org'}, 'agentrouter.org')
 	assert checkin._cookie_matches_host({'domain': ''}, 'agentrouter.org')
 	assert not checkin._cookie_matches_host({'domain': 'github.com'}, 'agentrouter.org')
+
+
+def test_check_in_account_closes_the_kept_open_browser(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	account = AccountConfig(cookies={'session': 'sid'}, api_user='1', provider='agentrouter')
+	closed: list[str] = []
+
+	class _FakeBrowser:
+		async def close(self):
+			closed.append('closed')
+
+	class _FakePage:
+		url = 'https://agentrouter.org/login'
+
+	prepared = checkin.PreparedCookies({'acw_tc': 'waf', 'session': 'sid'}, browser=_FakeBrowser(), page=_FakePage())
+
+	async def fake_prepare(_account_name, _provider, user_cookies):
+		return checkin.PreparedCookies(dict(prepared), browser=prepared.browser, page=prepared.page)
+
+	async def fake_browser(account_name, provider_config, user_cookies, *, api_user=None, token=None, page=None):
+		assert page is prepared.page
+		return True, {'success': True, 'quota': 1.0, 'used_quota': 0.0}, None
+
+	monkeypatch.setattr(checkin, 'prepare_cookies', fake_prepare)
+	monkeypatch.setattr(
+		checkin,
+		'run_check_in_requests',
+		lambda *args, **kwargs: (
+			False,
+			{'success': False, 'error': 'HTML instead of JSON (WAF challenge page?)'},
+			None,
+		),
+	)
+	monkeypatch.setattr(checkin, 'run_check_in_with_browser', fake_browser)
+
+	success, _before, _after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
+
+	assert success is True
+	assert closed == ['closed']
