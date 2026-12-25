@@ -257,6 +257,15 @@ def get_user_info(client, headers, user_info_url: str):
 		response = client.get(user_info_url, headers=headers, timeout=30)
 
 		if response.status_code == 200:
+			# A 200 with an HTML body is a WAF challenge page or the SPA shell, not the API.
+			# Never try to parse it as JSON: the real API always answers with JSON.
+			mime = response.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+			if mime in ('text/html', 'application/xhtml+xml'):
+				return {
+					'success': False,
+					'error': 'Failed to get user info: HTTP 200 returned HTML instead of JSON (WAF challenge page?), '
+					'enable bypass_method=waf_cookies for this provider',
+				}
 			data = response.json()
 			if data.get('success'):
 				user_data = data.get('data', {})
@@ -269,6 +278,12 @@ def get_user_info(client, headers, user_info_url: str):
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
 		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+	except ValueError:
+		return {
+			'success': False,
+			'error': 'Failed to get user info: HTTP 200 returned a non-JSON body (WAF challenge page?), '
+			'enable bypass_method=waf_cookies for this provider',
+		}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
@@ -321,12 +336,12 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
 				return False
 		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
+			# HTTP 200 with a non-JSON body is a WAF challenge page or the SPA shell
+			# (e.g. when the sign-in endpoint does not exist). It never proves a check-in,
+			# so do not treat the word "success" in the body as a successful check-in.
+			print(f'[FAILED] {account_name}: Check-in failed - Invalid response format (non-JSON HTTP 200 response)')
+			debug_print(f'[DEBUG] {account_name}: Response body: {" ".join(response.text.split())[:200]}')
+			return False
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		if response.status_code == 401:
