@@ -5,7 +5,7 @@ import httpx
 
 import checkin
 from checkin import CheckinResult, _check_in_in_browser, execute_check_in, get_user_info, parse_user_info_response
-from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, ProviderConfig
+from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, ProviderConfig, load_accounts_config
 
 
 def _client(body: str, content_type: str, status: int = 200) -> httpx.Client:
@@ -264,3 +264,17 @@ def test_check_in_account_closes_the_kept_open_browser(monkeypatch):
 
 	assert success is True
 	assert closed == ['closed']
+
+
+def test_github_oauth_account_needs_no_cookies_or_api_user(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps([{'name': 'gh', 'provider': 'agentrouter', 'github_oauth': True}]),
+	)
+
+	accounts = load_accounts_config()
+
+	assert accounts is not None and len(accounts) == 1
+	assert accounts[0].has_github_oauth() is True
+	assert accounts[0].api_user is None

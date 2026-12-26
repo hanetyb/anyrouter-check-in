@@ -176,6 +176,7 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	github_oauth: bool = False
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -191,6 +192,7 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			github_oauth=bool(data.get('github_oauth')),
 		)
 
 	def has_access_token(self) -> bool:
@@ -200,6 +202,10 @@ class AccountConfig:
 	def has_login_credentials(self) -> bool:
 		"""是否配置了邮箱密码登录"""
 		return bool(self.email and self.password)
+
+	def has_github_oauth(self) -> bool:
+		"""是否通过 GitHub OAuth 重新登录（AgentRouter 的签到方式）"""
+		return self.github_oauth
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -233,19 +239,22 @@ def load_accounts_config() -> list[AccountConfig] | None:
 
 			has_token = bool(account_dict.get('token'))
 			has_login = account_dict.get('email') and account_dict.get('password')
+			has_oauth = bool(account_dict.get('github_oauth'))
 			refresh_cookie = parse_cookies(account_dict.get('cookies')).get(NEW_API_REFRESH_COOKIE_NAME)
 			has_refresh_cookie = isinstance(refresh_cookie, str) and bool(refresh_cookie.strip())
 
-			if 'api_user' not in account_dict and not (has_login or has_token or has_refresh_cookie):
+			if 'api_user' not in account_dict and not (has_login or has_token or has_refresh_cookie or has_oauth):
 				print(
-					f'ERROR: Account {i + 1} missing required field (api_user) - only email+password, access token, or new_api_refresh cookie can omit it'
+					f'ERROR: Account {i + 1} missing required field (api_user) - only email+password, access token, github_oauth, or new_api_refresh cookie can omit it'
 				)
 				return None
 
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
 
-			if not has_cookies and not has_login and not has_token:
-				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an access token')
+			if not has_cookies and not has_login and not has_token and not has_oauth:
+				print(
+					f'ERROR: Account {i + 1} must have cookies, email+password, an access token, or github_oauth=true'
+				)
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

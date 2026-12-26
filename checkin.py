@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -34,6 +35,7 @@ from utils.browser import (
 	save_login_screenshot,
 	take_pending_screenshots,
 	verify_browser_login,
+	wait_for_logged_in,
 	wait_for_waf_ready,
 )
 from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, load_accounts_config, parse_cookies
@@ -272,6 +274,121 @@ async def login_with_credentials(
 		print(f'[FAILED] {account_name}: Error during login: {e}')
 		if page is not None:
 			await save_login_screenshot(page, provider_name, account_name, 'login-error')
+		return None
+	finally:
+		if capture is not None:
+			capture.detach()
+		await context.close()
+
+
+async def _click_github_login(page, account_name: str) -> bool:
+	"""点击登录页上的 GitHub 登录按钮。"""
+	for locator in (
+		page.get_by_role('button', name=re.compile('github', re.IGNORECASE)),
+		page.locator('button:has-text("GitHub")'),
+		page.get_by_text(re.compile('^\\s*GitHub\\s*$', re.IGNORECASE)),
+	):
+		try:
+			if await locator.count() and await locator.first.is_visible():
+				await locator.first.click()
+				return True
+		except Exception:  # nosec B112
+			continue
+	print(f'[FAILED] {account_name}: GitHub login button not found on the login page')
+	return False
+
+
+async def _read_balance_with_cookies(account, provider_config) -> dict | None:
+	"""用配置里已有的 session 先读一次余额（作为重新登录前的基准）。"""
+	cookies = parse_cookies(account.cookies)
+	api_user = account.api_user
+	if not cookies or not api_user:
+		return None
+	try:
+		with httpx.Client(timeout=30.0) as client:
+			client.cookies.update(cookies)
+			return get_user_info(
+				client,
+				{'Accept': 'application/json', provider_config.api_user_key: str(api_user)},
+				f'{provider_config.domain.rstrip("/")}{provider_config.user_info_path}',
+			)
+	except Exception as e:  # nosec B110
+		debug_print(f'[DEBUG] Pre-login balance unavailable: {e}')
+		return None
+
+
+async def login_with_github_oauth(account_name: str, provider_config, provider_name: str) -> BrowserLoginResult | None:
+	"""通过 GitHub OAuth 重新登录一次（AgentRouter 的每日签到就是重新登录）。
+
+	GitHub 的登录状态保存在持久化浏览器配置中：首次需要在可见窗口里手动登录 GitHub，
+	之后每次运行都能无人值守地重新完成 OAuth。
+	"""
+	print(f'[PROCESSING] {account_name}: Logging in with GitHub OAuth (daily check-in = re-login)...')
+
+	domain = provider_config.domain.rstrip('/')
+	login_url = f'{domain}{provider_config.login_path}'
+	console_url = f'{domain}{provider_config.console_path}'
+	settings = load_browser_login_settings(account_name, provider_name, persist_profile=True)
+	timeout_ms = settings.wait_timeout_ms
+	debug_print(f'[INFO] {account_name}: OAuth browser profile={settings.profile_dir}, headless={settings.headless}')
+
+	try:
+		context = await launch_login_context(settings, use_proxy=provider_config.use_proxy)
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Browser launch failed: {e}')
+		return None
+
+	page = None
+	capture = None
+	try:
+		page = await context.new_page()
+		await prepare_browser_page(page)
+		capture = BrowserAuthCapture(page, console_url, provider_config.user_info_path)
+
+		# 站点按“登录”发放奖励，必须先退出已有会话再重新登录。
+		if await has_session_cookie(page):
+			print(f'[INFO] {account_name}: Logging out the existing session before re-login')
+			try:
+				await page.goto(
+					f'{domain}/api/user/logout', wait_until='domcontentloaded', timeout=min(timeout_ms, 30_000)
+				)
+			except Exception as exc:  # nosec B110
+				debug_print(f'[DEBUG] {account_name}: Logout request: {exc}')
+			await context.clear_cookies(name='session')
+
+		await navigate_login_page(page, login_url, timeout_ms, provider=provider_name, account_name=account_name)
+		if not await is_logged_in(page, console_url):
+			if not await _click_github_login(page, account_name):
+				await save_login_screenshot(page, provider_name, account_name, 'github-button-missing')
+				return None
+			if not await wait_for_logged_in(page, timeout_ms, capture=capture):
+				print(f'[FAILED] {account_name}: GitHub OAuth did not return to the console within {timeout_ms}ms')
+				print(
+					f'[HINT] {account_name}: If GitHub asked you to log in, run once with CHECKIN_HEADLESS=false '
+					'and finish the GitHub login in the browser window; the profile keeps you logged in afterwards'
+				)
+				await save_login_screenshot(page, provider_name, account_name, 'github-oauth-timeout')
+				return None
+
+		user_profile = await verify_browser_login(page, console_url, timeout_ms, capture=capture)
+		if not user_profile:
+			print(f'[FAILED] {account_name}: GitHub OAuth login failed - user session not verified')
+			await save_login_screenshot(page, provider_name, account_name, 'github-oauth-not-verified')
+			return None
+
+		cookie_urls = [f'{domain}{provider_config.user_info_path}', f'{domain}{NEW_API_AUTH_REFRESH_PATH}']
+		cookies = await context.cookies(cookie_urls)
+		all_cookies = {
+			cookie['name']: cookie['value'] for cookie in cookies if cookie.get('name') and cookie.get('value')
+		}
+		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
+		print(f'[SUCCESS] {account_name}: GitHub OAuth login successful, got {len(all_cookies)} cookies')
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=capture.access_token)
+
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Error during GitHub OAuth login: {e}')
+		if page is not None:
+			await save_login_screenshot(page, provider_name, account_name, 'github-oauth-error')
 		return None
 	finally:
 		if capture is not None:
@@ -651,6 +768,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
 	all_cookies: dict | None = None
 	user_cookies: dict = {}
+	pre_login_info: dict | None = None
 	resolved_api_user: str | None = None
 	resolved_access_token: str | None = None
 	auth_method = None
@@ -664,6 +782,20 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if waf_cookies is None:
 			return False, None, None
 		all_cookies = waf_cookies
+	elif account.has_github_oauth():
+		print(f'[INFO] {account_name}: Attempting GitHub OAuth re-login (daily check-in)...')
+		pre_login_info = await _read_balance_with_cookies(account, provider_config)
+		if pre_login_info and pre_login_info.get('success'):
+			print(f'[INFO] {account_name}: Balance before re-login: {pre_login_info["display"]}')
+		login_result = await login_with_github_oauth(account_name, provider_config, account.provider)
+		if login_result:
+			all_cookies = login_result.cookies
+			resolved_api_user = login_result.api_user
+			resolved_access_token = login_result.access_token
+			auth_method = 'github oauth'
+		else:
+			print(f'[FAILED] {account_name}: GitHub OAuth re-login failed')
+			return False, pre_login_info, None
 	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
@@ -722,6 +854,9 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 				),
 				timeout=300,
 			)
+		if account.has_github_oauth() and pre_login_info and pre_login_info.get('success'):
+			# 奖励由重新登录发放：用登录前的余额作为基准，让通知显示本次 +$25。
+			return result[0], pre_login_info, result[2]
 		return result
 	finally:
 		await close_prepared_browser(all_cookies)
