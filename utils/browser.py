@@ -223,6 +223,10 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		'headless': settings.headless,
 		'humanize': settings.humanize,
 		'viewport': {'width': 1920, 'height': 1080},
+		# Real Chrome exposes navigator.webdriver=true under automation; GitHub then treats the
+		# login as a bot and drops the session on the next visit. Keep the browser looking normal
+		# so a persisted GitHub login survives for unattended OAuth re-logins.
+		'args': ['--disable-blink-features=AutomationControlled'],
 	}
 	if settings.humanize:
 		launch_kwargs['human_preset'] = 'careful'
@@ -246,6 +250,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 	from cloakbrowser import launch_async
 
 	context_kwargs = {'viewport': launch_kwargs.pop('viewport')}
+	launch_kwargs.pop('args', None)
 	browser = await launch_async(**launch_kwargs)
 	context = await browser.new_context(**context_kwargs)
 	return _EphemeralBrowserContext(context, browser)
