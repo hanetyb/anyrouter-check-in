@@ -1,0 +1,94 @@
+name: AgentRouter 签到（Ubuntu 本机 Runner）
+on:
+  schedule:
+    - cron: '30 3,15 * * *'
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: 开启调试模式（详细日志）
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  checkin:
+    # 运行在家庭网络里的 Ubuntu 自托管 Runner 上（住宅 IP，不会触发站点 WAF 滑块验证）
+    runs-on: [self-hosted, linux, home-linux]
+    environment: production
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: 1
+      DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          version: "latest"
+
+      - name: 安装依赖
+        run: uv sync --frozen
+
+      - name: 持久化目录（Runner 每次作业会清理仓库目录，浏览器配置必须放在仓库外）
+        run: |
+          state="$HOME/.local/share/agentrouter-check-in"
+          mkdir -p "$state/browser_profiles" "$state/state" "$state/cloakbrowser-cache"
+          {
+            echo "CHECKIN_BROWSER_PROFILE_DIR=$state/browser_profiles"
+            echo "CHECKIN_BALANCE_HASH_FILE=$state/state/balance_hash.txt"
+            echo "CLOAKBROWSER_CACHE_DIR=$state/cloakbrowser-cache"
+          } >> "$GITHUB_ENV"
+
+      - name: 安装反检测浏览器内核
+        run: |
+          # 使用 CloakBrowser 自带的反检测 Chromium，GitHub 才会把登录当成普通浏览器并长期保留登录状态。
+          uv run python -m cloakbrowser install || echo "::warning::cloakbrowser install failed; falling back to a local Chromium if available"
+          if ! find "$CLOAKBROWSER_CACHE_DIR" -name chrome -type f | grep -q .; then
+            for b in /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser /snap/bin/chromium; do
+              if [ -x "$b" ]; then echo "CLOAKBROWSER_BINARY_PATH=$b" >> "$GITHUB_ENV"; echo "::warning::falling back to $b"; break; fi
+            done
+          fi
+
+      - name: 执行签到
+        env:
+          # 桌面版 Ubuntu 会弹出浏览器窗口（首次运行需登录一次 GitHub）；无桌面的服务器自动用 xvfb。
+          CHECKIN_HEADLESS: 'false'
+          CHECKIN_HUMANIZE: 'true'
+          CHECKIN_WAIT_TIMEOUT_MS: '600000'
+          # 住宅 IP 直连即可。AgentRouter 的 $25 奖励在 GitHub OAuth 重新登录时发放，
+          # 账号使用 github_oauth 模式：每次运行都重新登录一次，GitHub 登录状态保存在持久化浏览器配置中。
+          PROVIDERS: '{"agentrouter":{"domain":"https://agentrouter.org","use_proxy":false,"bypass_method":null,"sign_in_path":null,"persist_profile":true}}'
+          ANYROUTER_ACCOUNTS: '[{"name":"agentrouter","provider":"agentrouter","github_oauth":true}]'
+          DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          CUSTOM_SMTP_SERVER: ${{ secrets.CUSTOM_SMTP_SERVER }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERPUSHKEY: ${{ secrets.SERVERPUSHKEY }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          WEIXIN_WEBHOOK: ${{ secrets.WEIXIN_WEBHOOK }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GOTIFY_URL: ${{ secrets.GOTIFY_URL }}
+          GOTIFY_TOKEN: ${{ secrets.GOTIFY_TOKEN }}
+          GOTIFY_PRIORITY: ${{ secrets.GOTIFY_PRIORITY }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_SERVER: ${{ secrets.BARK_SERVER }}
+        run: |
+          if [ -n "$DISPLAY" ]; then
+            uv run checkin.py
+          else
+            echo "No DISPLAY; running under xvfb (GitHub login needs a one-time headed run, see README)"
+            xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+          fi
+
+      - name: 上传调试截图
+        if: always() && env.DEBUG_MODE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkin-screenshots-${{ github.run_id }}
+          path: checkin_screenshots/
+          if-no-files-found: warn
+          retention-days: 14
