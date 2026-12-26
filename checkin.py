@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 from utils.browser import (
 	BrowserAuthCapture,
 	BrowserLoginResult,
+	_is_console_url,
 	has_session_cookie,
 	is_logged_in,
 	launch_login_context,
@@ -358,10 +359,38 @@ async def login_with_github_oauth(account_name: str, provider_config, provider_n
 
 		await navigate_login_page(page, login_url, timeout_ms, provider=provider_name, account_name=account_name)
 		if not await is_logged_in(page, console_url):
+			# 站点把 GitHub OAuth 放在弹出窗口里完成；授权成功后弹出窗口回到控制台（或自行关闭），
+			# 会话 cookie 写入同一个浏览器上下文，这里再让主窗口进入控制台完成验证。
+			popup = None
+
+			def _on_popup(opened):
+				nonlocal popup
+				popup = opened
+
+			page.on('popup', _on_popup)
 			if not await _click_github_login(page, account_name):
 				await save_login_screenshot(page, provider_name, account_name, 'github-button-missing')
 				return None
-			if not await wait_for_logged_in(page, timeout_ms, capture=capture):
+			deadline = time.monotonic() + timeout_ms / 1000
+			while time.monotonic() < deadline:
+				if await is_logged_in(page, console_url) or capture.verified.is_set():
+					break
+				if popup is not None and (popup.is_closed() or _is_console_url(popup.url, console_url)):
+					print(f'[INFO] {account_name}: GitHub authorization completed in the pop-up window')
+					break
+				await asyncio.sleep(1)
+			if popup is not None and not popup.is_closed():
+				try:
+					await popup.close()
+				except Exception:  # nosec B110
+					pass
+			page.remove_listener('popup', _on_popup)
+			if not await is_logged_in(page, console_url) and not capture.verified.is_set():
+				try:
+					await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
+				except Exception as exc:  # nosec B110
+					debug_print(f'[DEBUG] {account_name}: Console navigation after OAuth: {exc}')
+			if not await wait_for_logged_in(page, min(timeout_ms, 30_000), capture=capture):
 				print(f'[FAILED] {account_name}: GitHub OAuth did not return to the console within {timeout_ms}ms')
 				print(
 					f'[HINT] {account_name}: If GitHub asked you to log in, run once with CHECKIN_HEADLESS=false '
