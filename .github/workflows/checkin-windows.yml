@@ -49,8 +49,10 @@ jobs:
           CHECKIN_HEADLESS: 'true'
           CHECKIN_HUMANIZE: 'true'
           CHECKIN_WAIT_TIMEOUT_MS: '120000'
-          # 住宅 IP 直连即可；不需要 WAF 绕过和代理
-          PROVIDERS: '{"agentrouter":{"domain":"https://agentrouter.org","use_proxy":false,"sign_in_path":"/api/user/checkin"}}'
+          # 住宅 IP 直连即可，不需要 WAF 绕过和代理。
+          # 站点的 /api/user/checkin 对普通用户返回“权限不足”，$25 奖励只在 GitHub OAuth 重新登录时发放，
+          # 因此这里只做余额监控（sign_in_path 为空），余额变化时发送通知。
+          PROVIDERS: '{"agentrouter":{"domain":"https://agentrouter.org","use_proxy":false,"bypass_method":null,"sign_in_path":null}}'
           ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
           DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
