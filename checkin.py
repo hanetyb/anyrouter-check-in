@@ -373,19 +373,27 @@ async def login_with_github_oauth(account_name: str, provider_config, provider_n
 				return None
 			deadline = time.monotonic() + timeout_ms / 1000
 			while time.monotonic() < deadline:
-				if await is_logged_in(page, console_url) or capture.verified.is_set():
+				if await is_logged_in(page, console_url):
 					break
 				if popup is not None and (popup.is_closed() or _is_console_url(popup.url, console_url)):
+					debug_print(f'[DEBUG] {account_name}: Pop-up finished at {popup.url}')
 					print(f'[INFO] {account_name}: GitHub authorization completed in the pop-up window')
 					break
 				await asyncio.sleep(1)
+			else:
+				if popup is not None:
+					debug_print(f'[DEBUG] {account_name}: Pop-up still open at {popup.url}')
 			if popup is not None and not popup.is_closed():
 				try:
 					await popup.close()
 				except Exception:  # nosec B110
 					pass
 			page.remove_listener('popup', _on_popup)
-			if not await is_logged_in(page, console_url) and not capture.verified.is_set():
+			if not await is_logged_in(page, console_url):
+				# The callback in the pop-up already stored the session cookie in this browser
+				# context; drop any stale capture state and let the main page enter the console.
+				capture.detach()
+				capture = BrowserAuthCapture(page, console_url, provider_config.user_info_path)
 				try:
 					await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
 				except Exception as exc:  # nosec B110
