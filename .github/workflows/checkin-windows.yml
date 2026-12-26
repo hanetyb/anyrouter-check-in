@@ -28,7 +28,7 @@ jobs:
       - name: 安装依赖
         run: uv sync --frozen
 
-      - name: 定位本机 Chrome 作为浏览器内核
+      - name: Locate local Chrome as the browser binary
         shell: powershell
         run: |
           $candidates = @(
@@ -39,9 +39,9 @@ jobs:
             "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
           )
           $browser = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $browser) { throw "未找到 Chrome/Edge，请安装 Chrome 或设置 CLOAKBROWSER_BINARY_PATH" }
+          if (-not $browser) { throw "Chrome/Edge not found; install Chrome or set CLOAKBROWSER_BINARY_PATH" }
           [IO.File]::AppendAllText($env:GITHUB_ENV, "CLOAKBROWSER_BINARY_PATH=$browser`n")
-          "使用浏览器内核: $browser"
+          Write-Host "Browser binary: $browser"
 
       - name: 执行签到
         env:
