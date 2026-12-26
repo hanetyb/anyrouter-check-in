@@ -14,6 +14,7 @@ jobs:
   checkin:
     # 运行在家庭网络里的自托管 Windows Runner 上（住宅 IP，不会触发站点 WAF 滑块验证）
     runs-on: [self-hosted, home-windows]
+    environment: production
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
