@@ -1,4 +1,4 @@
-﻿name: AgentRouter 签到（本机 Runner）
+name: AgentRouter 签到（本机 Runner）
 on:
   schedule:
     - cron: '0 */12 * * *'
@@ -25,15 +25,11 @@ jobs:
         with:
           version: "latest"
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
       - name: 安装依赖
         run: uv sync --frozen
 
       - name: 定位本机 Chrome 作为浏览器内核
-        shell: pwsh
+        shell: powershell
         run: |
           $candidates = @(
             "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
@@ -44,7 +40,7 @@ jobs:
           )
           $browser = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $browser) { throw "未找到 Chrome/Edge，请安装 Chrome 或设置 CLOAKBROWSER_BINARY_PATH" }
-          "CLOAKBROWSER_BINARY_PATH=$browser" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CLOAKBROWSER_BINARY_PATH=$browser`n")
           "使用浏览器内核: $browser"
 
       - name: 执行签到
