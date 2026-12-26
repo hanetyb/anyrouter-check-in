@@ -1,0 +1,30 @@
+﻿name: debug-proxy
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Start proxy
+        env:
+          PROXY_SHARE_LINKS: ${{ secrets.PROXY_SHARE_LINKS }}
+          PROXY_TEST_URL: https://www.google.com/generate_204
+          PROXY_REQUIRED: 'false'
+          MIHOMO_VERSION: v1.19.27
+          SINGBOX_VERSION: v1.14.1
+        run: bash scripts/setup_proxy.sh
+      - name: Probe through proxy
+        run: |
+          for u in https://www.google.com/generate_204 https://api.ipify.org https://agentrouter.org/api/status https://ps.air-outer.com/api/status https://agentrouter.org/login; do
+            echo "== $u"
+            curl -sS -m 30 -x http://127.0.0.1:7890 -o /dev/null -w "http=%{http_code} ssl_verify=%{ssl_verify_result} err=%{errormsg}\n" "$u" || true
+          done
+          echo "== direct exit ip"; curl -sS -m 20 https://api.ipify.org || true; echo
+          echo "== proxy exit ip"; curl -sS -m 20 -x http://127.0.0.1:7890 https://api.ipify.org || true; echo
+      - name: Stop proxy
+        if: always()
+        run: bash scripts/stop_proxy.sh
