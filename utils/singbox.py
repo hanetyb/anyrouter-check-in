@@ -188,14 +188,24 @@ def _transport(net: str, params: dict[str, str]) -> dict[str, Any] | None:
 		return None
 	if kind in {'ws', 'websocket'}:
 		transport: dict[str, Any] = {'type': 'ws'}
-		if params.get('path'):
-			transport['path'] = params['path']
+		path = params.get('path', '')
+		early_data = params.get('ed') or params.get('maxEarlyData') or ''
+		early_header = params.get('eh', '')
+		if '?' in path:
+			# Xray convention: "?ed=2048" inside the path enables early data through the
+			# Sec-WebSocket-Protocol header and must not be sent as part of the path.
+			base, _, path_query = path.partition('?')
+			path_params = _query_dict(path_query)
+			early_data = early_data or path_params.get('ed', '') or path_params.get('maxEarlyData', '')
+			early_header = early_header or path_params.get('eh', '')
+			path = base
+		if path:
+			transport['path'] = path
 		if params.get('host'):
 			transport['headers'] = {'Host': params['host']}
-		early_data = params.get('ed') or params.get('maxEarlyData') or ''
 		if early_data.isdigit() and int(early_data) > 0:
 			transport['max_early_data'] = int(early_data)
-			transport['early_data_header_name'] = params.get('eh') or 'Sec-WebSocket-Protocol'
+			transport['early_data_header_name'] = early_header or 'Sec-WebSocket-Protocol'
 		return transport
 	if kind in {'grpc', 'gun'}:
 		transport = {'type': 'grpc'}

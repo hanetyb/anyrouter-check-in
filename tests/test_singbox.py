@@ -93,6 +93,25 @@ def test_parse_vless_ws_with_early_data():
 	}
 
 
+def test_parse_vless_ws_early_data_inside_path():
+	# Xray convention: "?ed=2048" is part of the path in share links and must be moved to
+	# max_early_data instead of being sent as the WebSocket path.
+	link = (
+		'vless://11111111-2222-3333-4444-555555555555@203.0.113.12:443?encryption=none&security=tls'
+		'&sni=pages.example.com&fp=chrome&type=ws&host=pages.example.com'
+		'&path=%2F11111111-2222-3333-4444-555555555555%3Fed%3D2048#cf'
+	)
+	_, outbound = _parse_ok(link)
+
+	assert outbound['transport'] == {
+		'type': 'ws',
+		'path': '/11111111-2222-3333-4444-555555555555',
+		'headers': {'Host': 'pages.example.com'},
+		'max_early_data': 2048,
+		'early_data_header_name': 'Sec-WebSocket-Protocol',
+	}
+
+
 def test_parse_vless_plaintext_has_no_tls():
 	link = 'vless://plain-uuid@p.example.com:2095?type=ws&path=%2F&security=none#plain'
 	_, outbound = _parse_ok(link)
