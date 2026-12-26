@@ -56,7 +56,8 @@ from utils.proxy import get_playwright_proxy, get_proxy_server
 
 load_dotenv()
 
-BALANCE_HASH_FILE = 'balance_hash.txt'
+# Self-hosted runners wipe the working directory before every job; keep the hash outside the repo.
+BALANCE_HASH_FILE = os.getenv('CHECKIN_BALANCE_HASH_FILE', '').strip() or 'balance_hash.txt'
 
 
 def load_balance_hash():

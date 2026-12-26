@@ -29,6 +29,15 @@ jobs:
       - name: 安装依赖
         run: uv sync --frozen
 
+      - name: 持久化目录（Runner 每次作业会清理仓库目录，配置文件必须放在仓库外）
+        shell: powershell
+        run: |
+          $state = Join-Path $env:LOCALAPPDATA 'agentrouter-check-in'
+          New-Item -ItemType Directory -Force (Join-Path $state 'browser_profiles') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $state 'state') | Out-Null
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CHECKIN_BROWSER_PROFILE_DIR=$(Join-Path $state 'browser_profiles')`n")
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CHECKIN_BALANCE_HASH_FILE=$(Join-Path $state 'state\balance_hash.txt')`n")
+
       - name: 安装反检测浏览器内核
         shell: powershell
         run: |
