@@ -299,6 +299,22 @@ async def _click_github_login(page, account_name: str) -> bool:
 	return False
 
 
+async def _confirm_github_oauth(popup) -> bool:
+	"""GitHub 授权确认页：点击 Authorize 按钮（仅点击一次）。"""
+	for locator in (
+		popup.get_by_role('button', name=re.compile('authorize', re.IGNORECASE)),
+		popup.locator('button[name="authorize"]'),
+		popup.locator('button:has-text("Authorize")'),
+	):
+		try:
+			if await locator.count() and await locator.first.is_visible():
+				await locator.first.click()
+				return True
+		except Exception:  # nosec B112
+			continue
+	return False
+
+
 async def _read_balance_with_cookies(account, provider_config) -> dict | None:
 	"""用配置里已有的 session 先读一次余额（作为重新登录前的基准）。"""
 	cookies = parse_cookies(account.cookies)
@@ -372,6 +388,7 @@ async def login_with_github_oauth(account_name: str, provider_config, provider_n
 				await save_login_screenshot(page, provider_name, account_name, 'github-button-missing')
 				return None
 			deadline = time.monotonic() + timeout_ms / 1000
+			confirmed = False
 			while time.monotonic() < deadline:
 				if await is_logged_in(page, console_url):
 					break
@@ -379,6 +396,10 @@ async def login_with_github_oauth(account_name: str, provider_config, provider_n
 					debug_print(f'[DEBUG] {account_name}: Pop-up finished at {popup.url}')
 					print(f'[INFO] {account_name}: GitHub authorization completed in the pop-up window')
 					break
+				if popup is not None and not confirmed and '/login/oauth/authorize' in urlsplit(popup.url).path:
+					# GitHub may show the consent page for the app; confirm it once.
+					if await _confirm_github_oauth(popup):
+						confirmed = True
 				await asyncio.sleep(1)
 			else:
 				if popup is not None:

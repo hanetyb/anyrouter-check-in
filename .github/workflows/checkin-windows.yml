@@ -29,20 +29,29 @@ jobs:
       - name: 安装依赖
         run: uv sync --frozen
 
-      - name: Locate local Chrome as the browser binary
+      - name: 安装反检测浏览器内核
         shell: powershell
         run: |
-          $candidates = @(
-            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-            "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
-            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
-            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-          )
-          $browser = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $browser) { throw "Chrome/Edge not found; install Chrome or set CLOAKBROWSER_BINARY_PATH" }
-          [IO.File]::AppendAllText($env:GITHUB_ENV, "CLOAKBROWSER_BINARY_PATH=$browser`n")
-          Write-Host "Browser binary: $browser"
+          # 参考 jiang7f/checkin-agentrouter：使用 CloakBrowser 自带的反检测 Chromium，
+          # GitHub 才会把登录当成普通浏览器并长期保留登录状态（真实 Chrome 受自动化控制会被撤销会话）。
+          $env:CLOAKBROWSER_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'cloakbrowser-cache'
+          try { uv run python -m cloakbrowser install 2>&1 | Select-Object -Last 3 } catch { Write-Host "cloakbrowser install failed: $_" }
+          $cache = $env:CLOAKBROWSER_CACHE_DIR
+          $stealth = Get-ChildItem $cache -Recurse -Filter chrome.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($stealth) {
+            Write-Host "Using stealth Chromium: $($stealth.FullName)"
+          } else {
+            $candidates = @(
+              "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+              "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+              "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+            )
+            $browser = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $browser) { throw "No browser available: cloakbrowser install failed and Chrome not found" }
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "CLOAKBROWSER_BINARY_PATH=$browser`n")
+            Write-Host "WARNING: falling back to local Chrome (GitHub may not keep the login): $browser"
+          }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CLOAKBROWSER_CACHE_DIR=$cache`n")
 
       - name: 执行签到
         env:
