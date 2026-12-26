@@ -53,7 +53,9 @@ def _read_response(response: httpx.Response) -> tuple[dict | None, str]:
 				return None, '站点要求完成 Turnstile 验证，请在站点页面签到'
 			if 'check-in feature is not enabled' in message or '签到功能未启用' in message:
 				return None, '站点未启用签到功能'
-		return None, '签到接口返回业务失败'
+		message = payload.get('message')
+		detail = f': {str(message)[:80]}' if isinstance(message, str) and message else ''
+		return None, f'签到接口返回业务失败{detail}'
 	return payload, ''
 
 
