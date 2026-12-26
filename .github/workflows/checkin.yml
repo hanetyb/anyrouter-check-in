@@ -1,7 +1,6 @@
-name: AnyRouter 自动签到
+﻿name: AnyRouter 自动签到
 on:
-  schedule:
-    - cron: '0 */12 * * *'
+  # 定时任务已改由 checkin-windows.yml（本机 Runner）执行；云端 Runner 会被站点 WAF 拦截
   workflow_dispatch:
     inputs:
       debug:
